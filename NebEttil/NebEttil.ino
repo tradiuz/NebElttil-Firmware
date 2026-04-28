@@ -5,8 +5,16 @@
  *  Originally By: Quinie.nl
  *  Modified heavily by: tradiuz
  */
+
+//  Add pin override #defines before mcu_specific.h
+// Example:
+// #define PIN_DISPLAY 10
+
+#define DEBUG
+
+#include "mcu_specific.h"
+
 #include <Arduino.h>
-#include "hardware_configs.h"
 
 // uClock handles the timer functions
 #include <uClock.h>  
@@ -22,12 +30,15 @@
 // EEPROM to store settings between power cycles
 #include <EEPROM.h>
 
-#define EE_CONFIG 0
-#define EE_MODE 1
+#define EE_CONFIG     0
+#define EE_MODE       1
 #define EE_RESET_BEAT 3
-#define EE_BPM 16
-#define EE_PPQN 32
-#define EE_VALID 1  // change to wipe memory
+#define EE_BPM        16
+#define EE_PPQN       32
+#define EE_SOURCE     64
+#define EE_SEQUENCE   512
+
+#define EE_VALID 13  // change to wipe memory
 #define INTERVAL_AUTOSAVE 30000 // 30 seconds
 
 // These are used to output the clock on the 595 chip
@@ -53,16 +64,30 @@ byte outputs[8] = {
 #define OUT_8 0b00010000
 #define OUTPUT_CLEAR 0b00000000
 
-utin32_t 
+
+struct output {
+  byte id;
+  byte reg;
+  byte mode;
+  bool active;
+  uint32_t clear_time;
+};
+
+output output_one;
+
 uint32_t trigger_clear;
+
+bool clock_source = 0; // 0 - internal, 1 - external 
+
+String source[] = {"Int ", "E cl"};
 
 float bpm = 120;  // Default BPM value 
 float maxBPM = 300;
-byte reset_beat = 16;
+
+
 umodular::clock::uClockClass::PPQNResolution ppqn = uClock.PPQN_24; // Pulse per beat
 
-#define PPQN_IDX 8
-const umodular::clock::uClockClass::PPQNResolution ppqn_valid[PPQN_IDX] = { 
+const umodular::clock::uClockClass::PPQNResolution ppqn_valid[] = { 
   uClock.PPQN_1, 
   uClock.PPQN_2, 
   uClock.PPQN_4, 
@@ -72,13 +97,16 @@ const umodular::clock::uClockClass::PPQNResolution ppqn_valid[PPQN_IDX] = {
   uClock.PPQN_48, 
   uClock.PPQN_96
   };
+
+
+const uint8_t PPQN_IDX = sizeof(ppqn_valid) / sizeof(umodular::clock::uClockClass::PPQNResolution);
+
 byte ppqn_index = 0;
-byte ppqn_max = 96; // maximum pulse per beat (too large will result in wierd stuff)
+
 const uint8_t track_system = 0;
 
 
 // View definitions
-#define VIEW_SETUP     0
 #define VIEW_BPM       1
 #define VIEW_TYPE      2
 #define VIEW_PPQN      4
@@ -87,37 +115,89 @@ const uint8_t track_system = 0;
 #define VIEW_SEQUENCER 32
 #define VIEW_CHANCE    64
 
-// Mode definitions
-#define MODE_CLOCK     0
-#define MODE_BEAT      1
-#define MODE_SEQUENCER 2
-#define MODE_DIVIDER   3
-#define MODE_RANDOM    4
-#define MODE_IDX       5
 
-struct NebMode {
-    char name[5];
+// Mode definitions
+#define MODE_CLOCK     1
+#define MODE_BEAT      2
+#define MODE_SEQUENCER 3
+#define MODE_DIVIDER   4
+#define MODE_RANDOM    5
+
+
+
+struct neb {
+    byte id;
+    String name;
     byte outputs;
     byte resets;
     byte views;
+    neb(
+      byte id, 
+      String name, 
+      byte outputs, 
+      byte resets, 
+      byte views
+      ): 
+        id(id), 
+        name(name), 
+        outputs(outputs), 
+        resets(resets), 
+        views(views) 
+        {}
+} ;
+
+
+neb mode[] =  {
+  neb(MODE_CLOCK,     "CLOC", 0b11001100, 0b00110011, 0b00011111),
+  neb(MODE_BEAT,      "BEAT", 0b11001100, 0b00110011, 0b00011011),
+  neb(MODE_SEQUENCER, "SECN", 0b11001100, 0b00110011, 0b00111011),
+  neb(MODE_DIVIDER,   "dudr", 0b11001100, 0b00110011, 0b00011011),
+  neb(MODE_RANDOM,    "RAND", 0b11001100, 0b00110011, 0b01011011)
 };
 
-struct NebMode mode_clock =  { "CLOC" ,
-  0b11001100,
-  0b00110011, 
-  0b11111111
-  };
-//, mode_beat, mode_sequencer, mode_divider, mode_random;
+const uint8_t MODE_IDX = sizeof(mode) / sizeof(neb);
 
-String clockType[MODE_IDX] = { "CLOC", "BEAT", "C  B", "RAND", "SECN"}; // String values for screen clocktype
 byte clock_mode = MODE_CLOCK; // current clock type
 
+neb mode_current = mode[clock_mode];
 
+byte reset_beat = 16;
+
+#define MAX_RESET 64
+
+
+bool sequence[] = {
+  1, 1, 1, 1,
+  1, 0, 0, 0,
+  1, 0, 1, 0,
+  1, 0, 0, 1,
+  
+  0, 0, 0, 0,
+  0, 0, 0, 0,
+  0, 0, 0, 0,
+  0, 0, 0, 0,
+
+  0, 0, 0, 0,
+  0, 0, 0, 0,
+  0, 0, 0, 0,
+  0, 0, 0, 0,
+
+  0, 0, 0, 0,
+  0, 0, 0, 0,
+  0, 0, 0, 0,
+  0, 0, 0, 0
+};
+
+byte rand_chance = 50;
 
 // Current view
 byte view = VIEW_BPM;
 
-TM1637 tm(TM1637_CLK_PIN, TM1637_DIO_PIN);
+byte cursor = 0;
+
+TM1637 tm(PIN_DISP_CLOCK, PIN_DISP_DATA);
+
+uint32_t display_timeout = millis();
 
 // Setup inputs
 #define DEBOUNCE_MS 50
@@ -127,9 +207,13 @@ volatile bool knob_armed = false;
 RotaryEncoder *knob = nullptr;
 
 void check_knob(){
-  if (!knob_armed){
+  static bool status = digitalRead(PIN_ENC_S);
+  if (!knob_armed && status){
     knob_db = millis();
     knob_armed = true;
+  } else if (knob_armed && !status){
+    knob_armed = false;
+    knob_db = millis();
   }
 }
 
@@ -139,7 +223,7 @@ void check_position(){
 
 
 byte limit_range_byte(byte input, byte min = 0, byte max = 255){
-  if (input > min && input < max ) {
+  if (input >= min && input <= max ) {
     return input;
   } else if (input > max) {
     return max;
@@ -149,7 +233,7 @@ byte limit_range_byte(byte input, byte min = 0, byte max = 255){
 }
 
 byte limit_range_float(float input, float min = 0, float max = 255){
-  if (input > min && input < max ) {
+  if (input >= min && input <= max ) {
     return input;
   } else if (input > max) {
     return max;
@@ -179,6 +263,10 @@ void update_eeprom(){
     EEPROM.put(EE_PPQN, ppqn);
     EEPROM.put(EE_RESET_BEAT,reset_beat);
     EEPROM.put(EE_CONFIG,EE_VALID);
+    EEPROM.put(EE_SOURCE, clock_source);
+
+    EEPROM.put(EE_SEQUENCE, sequence);
+
     lastUpdate = millis();
   }
 }
@@ -187,7 +275,7 @@ void initEEPROM(){
   float _bpm;
   byte _clock_mode, _ppqn, _reset_beat;
   
-  if (EEPROM[0] != 128) { 
+  if (EEPROM[0] != EE_VALID) { 
     update_eeprom();
   } 
   
@@ -195,7 +283,8 @@ void initEEPROM(){
   EEPROM.get(EE_MODE,_clock_mode);
   EEPROM.get(EE_PPQN,_ppqn);
   EEPROM.get(EE_RESET_BEAT,_reset_beat);
-
+  EEPROM.get(EE_SEQUENCE, sequence);
+  EEPROM.get(EE_SOURCE, clock_source);
   bpm = limit_range_float(_bpm, 1, MAX_BPM);
   clock_mode = limit_range_byte(_clock_mode, 0, MODE_IDX);
   reset_beat = limit_range_byte(_reset_beat, 1, 128);
@@ -210,44 +299,60 @@ void initEEPROM(){
 void setup() {
   // Set timer for internal clock
 
+#ifdef DEBUG
+  Serial.begin(9600);
+  Serial.println("Booting up!");
+#endif
   initEEPROM();
 
   uClock.setOutputPPQN(ppqn);
   uClock.setTempo(bpm);
-  uClock.init();
   uClock.setOnOutputPPQN(output_clock_pulse);
+  uClock.setOnSync(uClock.PPQN_1,output_clock_beat);
+  uClock.setClockMode(clock_mode ? uClock.EXTERNAL_CLOCK : uClock.INTERNAL_CLOCK);
+  uClock.setOnClockStart(clock_start);
+  uClock.setOnClockPause(clock_pause);
+  uClock.setOnClockStop(clock_stop);
   
+  uClock.init();
 
   // Set all the pins of 74HC595 as OUTPUT
-  pinMode(outputLatchPin, OUTPUT);
-  pinMode(outputDataPin, OUTPUT);  
-  pinMode(outputClockPin, OUTPUT);
+  pinMode(PIN_SR_LATCH, OUTPUT);
+  pinMode(PIN_SR_DATA, OUTPUT);  
+  pinMode(PIN_SR_CLOCK, OUTPUT);
+  #ifdef PIN_LED
+  pinMode(PIN_LED, OUTPUT);
+  digitalWrite(PIN_LED, HIGH);
+  delay(500);
+  digitalWrite(PIN_LED, LOW);
+  #endif
+  pinMode(PIN_INT_START, INPUT);
+  pinMode(PIN_INT_STOP, INPUT);
+  pinMode (PIN_ENC_S, INPUT); 
   
-  pinMode(pin_start, INPUT);
-  pinMode(pin_stop, INPUT);
-  pinMode (ENC_S, INPUT); 
-  
-  knob = new RotaryEncoder(inputCLK,inputDT,RotaryEncoder::LatchMode::FOUR3);
+  knob = new RotaryEncoder(PIN_ENC_A,PIN_ENC_B,RotaryEncoder::LatchMode::FOUR3);
 
   // Only works on non-AVR boards, but worth it for RP2040/ESP32/etc
-  attachInterrupt(digitalPinToInterrupt(ENC_A), check_position, CHANGE);
-  attachInterrupt(digitalPinToInterrupt(ENC_B), check_position, CHANGE);
-  attachInterrupt(digitalPinToInterrupt(ENC_S), check_knob, FALLING);
+  attachInterrupt(digitalPinToInterrupt(PIN_ENC_A), check_position, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(PIN_ENC_B), check_position, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(PIN_ENC_S), check_knob, FALLING);
 
   // works on all platforms, corresponds to the stop and play buttons and CV in.
-  attachInterrupt(digitalPinToInterrupt(pin_stop), trigger_stop, FALLING );
-  attachInterrupt(digitalPinToInterrupt(pin_start), trigger_play, FALLING );
-
+  attachInterrupt(digitalPinToInterrupt(PIN_INT_STOP), trigger_stop, FALLING );
+  attachInterrupt(digitalPinToInterrupt(PIN_INT_START), trigger_play, FALLING );
+  //bpm = 100;
   // Start display
   tm.begin();
-  tm.setBrightness(TM1637_BRIGHTNESS);
+  tm.setBrightness(5);
   tm.display(" HI ");
   delay(300);
-  tm.setFloatDigitCount(1);
-  
+  uClock.start();
   update_display();
-}
 
+#ifdef DEBUG
+  Serial.println("Boot complete, main loop begin!");
+#endif
+}
 
 void loop() {
   knob->tick();
@@ -255,35 +360,260 @@ void loop() {
   check_knob_button(); // Check Rotary Switch
   check_knob_rotation(); // Check Rotary 
   update_eeprom();
-
-  if (trigger_clear < loop_start){
-    outputClock(OUTPUT_CLEAR);
+  if (display_timeout != 0 && display_timeout < loop_start){
+    update_display();
+    display_timeout = 0;
+  }
+  if (trigger_clear != 0 && trigger_clear < loop_start){
+    output_clock_data(OUTPUT_CLEAR);
+    trigger_clear = 0;
   }
 }
 
-void update_display(){
+void update_display(){ 
 
+#ifdef DEBUG
+  Serial.print("View: ");
+  Serial.println(view);
+#endif
+  char buffer[5];
+  switch (view){
+    case VIEW_BPM:
+      sprintf(buffer,"b%02d", (int) bpm);
+      tm.display((String) buffer);
+      break;
+    case VIEW_TYPE:
+      tm.display(mode_current.name);
+      break;
+    case VIEW_PPQN:
+      sprintf(buffer,"p %02d", (int) ppqn);
+      tm.display((String) buffer);
+      break;
+    case VIEW_RESET:
+      sprintf(buffer,"r %02d", (int) reset_beat);
+      tm.display((String) buffer);
+      break;
+    case VIEW_CHANCE:
+      sprintf(buffer,"c %02d", (int) rand_chance);
+      tm.display((String) buffer);
+      break;
+    case VIEW_SEQUENCER:
+      sprintf(buffer,"%02d %d", (int) (cursor + 1), sequence[cursor] ? 1 : 0);
+      tm.display((String) buffer);
+      break;
+    case VIEW_SOURCE:
+      tm.display(source[clock_source]);
+      break;
+    default:
+      break;  
+  }
 }
 
-void output_clock_pulse(uint32_t tick){
+// Make the outputs do something, any pin defined goes high, any not, go low.
+void output_clock_data (byte pins){
+   digitalWrite(PIN_SR_LATCH, LOW);
+   shiftOut(PIN_SR_DATA, PIN_SR_CLOCK, LSBFIRST, pins);
+   digitalWrite(PIN_SR_LATCH, HIGH);
+}
 
+void output_clock_beat (uint32_t tick){
+  static bool blink;
+  static uint8_t step = 0;
+  
+
+  step = step >= reset_beat ? 0 : step + 1;
+
+  blink = !blink;
+  tm.setDp(blink ? 8 : 1);
+  #ifdef PIN_LED
+  digitalWrite(PIN_LED, blink);
+  #endif
+  switch (mode_current.id) {
+    case MODE_SEQUENCER:
+      if (sequence[step]) {
+        output_clock_data(mode_current.outputs);
+        tm.setDp(blink ? 4 : 2);
+      }
+      break;
+    case MODE_BEAT:
+      output_clock_data(mode_current.outputs);
+      trigger_clear = millis() + 10;
+      break;
+
+    default:
+      break;
+  }
+}
+
+
+void output_clock_pulse (uint32_t tick){
+  switch (mode_current.id){
+    case MODE_CLOCK:
+      output_clock_data(mode_current.outputs);
+      trigger_clear = millis() + 10;
+      break;
+
+    default:
+      break;
+  }
 }
 
 void check_knob_button(){
 
+  static bool last_state;
+  uint32_t check_ms = millis();
+  static bool knob_pressed;
+  knob_pressed = digitalRead(PIN_ENC_S);
+  
+  if (knob_pressed) {
+    if(knob_armed && knob_db + DEBOUNCE_MS < check_ms && !last_state){
+      knob_db = check_ms +  DEBOUNCE_MS;
+      update_view();
+    } else {
+      check_knob();
+    }
+  }
+  last_state = knob_pressed;
 }
 
 void check_knob_rotation(){
+  const int8_t dir = (int) knob->getDirection();
+  if (dir != 0 ){
+    switch(view) {
+        case VIEW_BPM:     
+          update_bpm(dir);
+          break;
+        case VIEW_TYPE:
+          update_type(dir);
+          break;
+        case VIEW_PPQN:
+          update_ppqn(dir);
+          break;
+        case VIEW_RESET:
+          update_reset(dir);         
+          break;
+        case VIEW_CHANCE:
+          update_chance(dir);         
+          break;
+        case VIEW_SOURCE:
+          update_source(dir);         
+          break;
+        case VIEW_SEQUENCER:
+        #ifdef DEBUG
+          Serial.println("Sequencer TBD.");
+        #endif
+          update_sequencer(dir);         
+          break;
+        default:
+          break;
+      }
+    }  
+}
+
+void clock_start(){
+  #ifdef DEBUG
+  Serial.println("Starting clock...");
+  #endif
+}
+
+void clock_pause(){
+  #ifdef DEBUG
+  Serial.println("Pausing clock...");
+  #endif
+
+}
+
+void clock_stop(){
+  #ifdef DEBUG
+  Serial.println("Stopping clock...");
+  #endif
 
 }
 
 void trigger_stop(){
-
+  static uint32_t trigger_last;
+   const uint32_t trigger_time = millis();
+  if(uClock.clock_state != uClock.STOPED && trigger_last + DEBOUNCE_MS < trigger_time ){
+    tm.display("STOP");
+    uClock.stop();
+    display_timeout = trigger_time + 500;
+    trigger_last = trigger_time;
+  }
 }
 
 void trigger_play(){
+  static uint32_t trigger_last;
+   const uint32_t trigger_time = millis();
+  if (trigger_last + DEBOUNCE_MS < trigger_time){
 
+    if(view != VIEW_SEQUENCER){
+      if(uClock.clock_state != uClock.STARTED) {
+        tm.display("PLAY");
+        uClock.start();
+      } else {
+        tm.display("PAUS");
+        uClock.pause();
+      }
+      trigger_last = trigger_time;
+      display_timeout = trigger_time + 500;
+    } else {
+      sequence[cursor] = !sequence[cursor];
+      update_display();
+    }
+  }
 }
+
+void update_view(){
+  view = view >= 128 ? 1 :  view * 2;
+  while ((view & mode_current.views) == 0){
+    view = view >= 128 ? 1 :  view * 2;
+  };
+  update_display();
+}
+
+void update_bpm(int8_t change){
+  bpm += change;
+  bpm = limit_range_byte(bpm, 1, MAX_BPM);
+  update_display();
+}
+
+void update_type(int8_t change){
+  mode_current = mode[limit_range_byte(mode_current.id + change, 1, MODE_IDX) - 1];
+  #ifdef DEBUG
+  Serial.print("mode: ");
+  Serial.println(mode_current.name);
+  #endif
+  update_display();
+}
+
+void update_ppqn(int8_t change){
+  ppqn_index = limit_range_byte(ppqn_index + change, 0, PPQN_IDX -1);
+  ppqn = ppqn_valid[ppqn_index];
+  update_display();
+}
+
+void update_reset(int8_t change){
+  reset_beat = reset_beat + change;
+  reset_beat = limit_range_byte(reset_beat, 1, MAX_RESET);
+  update_display();
+}
+
+void update_chance(int8_t change){
+  rand_chance = rand_chance + change;
+  rand_chance = limit_range_byte(rand_chance, 1, 100);
+  update_display();
+}
+
+void update_source(int8_t change){
+  clock_source = !clock_source;
+  update_display();
+}
+
+void update_sequencer(int8_t change){
+  cursor = limit_range_byte(cursor + change, 0, reset_beat -1);
+  update_display();
+}
+
 /*
 // Check if rotary switch has been pushed
 // Set the menuState
@@ -311,16 +641,16 @@ void CheckRotary() {
     const int8_t change = (dir == RotaryEncoder::Direction::CLOCKWISE) ? -1 : 1;
     switch(menuItem) {
         case 0:     
-          UpdateBPM(change);
+          UpdateBPM(dir);
           break;
         case 1:
-          UpdateClockType(change);
+          UpdateClockType(dir);
           break;
         case 2:
-          Updateppqn(change);
+          Updateppqn(dir);
           break;
         case 3:
-          UpdateResetOnBeat(change);         
+          UpdateResetOnBeat(dir);         
           break;
     }
       //prevPosition = currPosition;
@@ -590,12 +920,6 @@ void sendResetOut() {
   beatCounter = 0;
   outputClock(output_bits_resets);
   trigger_reset = millis() + 10;;
-}
-
-void output_clock_beat (uint32_t tick, uint8_t track){
-  if (clock_mode == MODE_BEAT){
-    outputClock(output_bits_clocks);
-  }
 }
 
 void displayMenuItem() {
